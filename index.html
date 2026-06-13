@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Badminton Matchmaker</title>
+    
+    <!-- Load React, ReactDOM, and Babel for in-browser JSX compilation -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Load Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+    
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+
+        // --- ALGORITHM LOGIC (Ported from Python Simulation) ---
+        const getPairingCost = (pairs) => {
+            let cost = 0;
+            for (const [p1, p2] of pairs) {
+                // Goal: Combined score should be close to 0
+                cost += Math.abs(p1.score + p2.score) * 10;
+                
+                // Rule: No repeated partners
+                if (p1.pastPartners.includes(p2.id)) {
+                    cost += 1000;
+                }
+                
+                // Rule: Newcomers (0 games) MUST pair with someone who is [-1, 0, 1]
+                if (p1.gamesPlayed === 0 && Math.abs(p2.score) > 1) cost += 5000;
+                if (p2.gamesPlayed === 0 && Math.abs(p1.score) > 1) cost += 5000;
+            }
+            return cost;
+        };
+
+        const optimizePairs = (players) => {
+            if (players.length < 2) return [];
+            
+            // Shuffle array utility
+            const shuffle = (array) => {
+                const arr = [...array];
+                for (let i = arr.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [arr[i], arr[j]] = [arr[j], arr[i]];
+                }
+                return arr;
+            };
+
+            let bestOverallPairs = [];
+            let bestOverallCost = Infinity;
+
+            // RANDOM RESTART LOGIC: Try 10 completely different starting shuffles
+            for (let attempt = 0; attempt < 10; attempt++) {
+                let currentPlayers = shuffle(players);
+                let currentPairs = [];
+                for (let i = 0; i < currentPlayers.length; i += 2) {
+                    if (i + 1 < currentPlayers.length) {
+                        currentPairs.push([currentPlayers[i], currentPlayers[i + 1]]);
+                    }
+                }
+                
+                let currentCost = getPairingCost(currentPairs);
+
+                // Hill Climbing: Try 2000 random swaps for this specific shuffle
+                for (let i = 0; i < 2000; i++) {
+                    if (currentPairs.length < 2) break;
+                    
+                    const idx1 = Math.floor(Math.random() * currentPairs.length);
+                    let idx2 = Math.floor(Math.random() * currentPairs.length);
+                    while (idx1 === idx2) {
+                        idx2 = Math.floor(Math.random() * currentPairs.length);
+                    }
+
+                    const pair1 = currentPairs[idx1];
+                    const pair2 = currentPairs[idx2];
+                    
+                    const newPair1 = [pair2[0], pair1[1]];
+                    const newPair2 = [pair1[0], pair2[1]];
+                    
+                    const testPairs = [...currentPairs];
+                    testPairs[idx1] = newPair1;
+                    testPairs[idx2] = newPair2;
+                    
+                    const cost = getPairingCost(testPairs);
+                    if (cost < currentCost) {
+                        currentCost = cost;
+                        currentPairs = testPairs;
+                    }
+                }
+
+                // If this starting shuffle resulted in a better final configuration, keep it!
+                if (currentCost < bestOverallCost) {
+                    bestOverallCost = currentCost;
+                    bestOverallPairs = currentPairs;
+                }
+            }
+            return bestOverallPairs;
+        };
+
+        const BadmintonApp = () => {
+            const [players, setPlayers] = useState([]);
+            const [numCourts, setNumCourts] = useState(4);
+            const [newPlayerName, setNewPlayerName] = useState('');
+            
+            const [currentRound, setCurrentRound] = useState(0);
+            const [matches, setMatches] = useState([]);
+            const [sittingOut, setSittingOut] = useState([]);
+            const [matchResults, setMatchResults] = useState({});
+            const [matchHistoryLog, setMatchHistoryLog] = useState([]);
+            const [errorMessage, setErrorMessage] = useState('');
+
+            // Timer & UI States
+            const [timeLeft, setTimeLeft] = useState(15 * 60);
+            const [isTimerRunning, setIsTimerRunning] = useState(false);
+            const [appState, setAppState] = useState('setup'); // 'setup', 'playing'
+            const [showResetConfirm, setShowResetConfirm] = useState(false);
+
+            useEffect(() => {
+                let interval;
+                if (isTimerRunning && timeLeft > 0) {
+                    interval = setInterval(() => {
+                        setTimeLeft((prev) => prev - 1);
+                    }, 1000);
+                } else if (timeLeft === 0) {
+                    setIsTimerRunning(false);
+                }
+                return () => clearInterval(interval);
+            }, [isTimerRunning, timeLeft]);
+
+            const formatTime = (seconds) => {
+                const m = Math.floor(seconds / 60);
+                const s = seconds % 60;
+                return `${m}:${s.toString().padStart(2, '0')}`;
+            };
+
+            const addPlayer = (e) => {
+                e.preventDefault();
+                if (!newPlayerName.trim()) return;
+                
+                const newPlayer = {
+                    id: Date.now().toString(),
+                    name: newPlayerName.trim(),
+                    score: 0,
+                    gamesPlayed: 0,
+                    pastPartners: [],
+                    satOutLastRound: false,
+                    isActive: true,
+                };
+                
+                setPlayers([...players, newPlayer]);
+                setNewPlayerName('');
+            };
+
+            const togglePlayerActive = (id) => {
+                setPlayers(players.map(p => p.id === id ? { ...p, isActive: !p.isActive } : p));
+            };
+
+            const removePlayer = (id) => {
+                setPlayers(players.filter(p => p.id !== id));
+            };
+
+            const handleReset = () => {
+                setPlayers([]);
+                setCurrentRound(0);
+                setMatches([]);
+                setSittingOut([]);
+                setMatchResults({});
+                setMatchHistoryLog([]);
+                setErrorMessage('');
+                setAppState('setup');
+                setTimeLeft(15 * 60);
+                setIsTimerRunning(false);
+                setShowResetConfirm(false);
+            };
+
+            const exportToCSV = () => {
+                let csvContent = "";
+                
+                // Section 1: Player Stats
+                csvContent += "--- PLAYER LEADERBOARD ---\n";
+                csvContent += "Name,Score,Games Played,Status\n";
+                const sortedPlayers = [...players].sort((a, b) => b.score - a.score);
+                sortedPlayers.forEach(p => {
+                    const status = p.isActive ? "Active" : "Inactive";
+                    csvContent += `"${p.name}",${p.score},${p.gamesPlayed},${status}\n`;
+                });
+                
+                // Section 2: Match History
+                csvContent += "\n--- MATCH HISTORY ---\n";
+                csvContent += "Round,Court,Team 1,Team 2,Winning Team\n";
+                matchHistoryLog.forEach(log => {
+                    log.matches.forEach((match, idx) => {
+                        csvContent += `${log.round},${idx + 1},"${match.team1}","${match.team2}","${match.winner}"\n`;
+                    });
+                });
+
+                // Generate and download Blob
+                const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.setAttribute("href", url);
+                link.setAttribute("download", "badminton_session_results.csv");
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                URL.revokeObjectURL(url);
+            };
+
+            const generateRound = (e) => {
+                // Prevent default event from forcing it to be a regeneration
+                if (e && e.preventDefault) e.preventDefault();
+                
+                // Check if this was triggered from the "Regenerate" button
+                const isRegen = e && e.target && e.target.id === 'regen-button';
+
+                const activePlayers = players.filter(p => p.isActive);
+                const maxActive = numCourts * 4;
+                
+                let nextPlaying = [];
+                let nextSitting = [];
+
+                if (activePlayers.length <= maxActive) {
+                    nextPlaying = [...activePlayers];
+                    setPlayers(players.map(p => ({ ...p, satOutLastRound: false })));
+                } else {
+                    const numToSit = activePlayers.length - maxActive;
+                    let eligibleToSit = activePlayers.filter(p => !p.satOutLastRound);
+                    
+                    if (eligibleToSit.length < numToSit) {
+                        eligibleToSit = [...activePlayers];
+                    }
+                    
+                    eligibleToSit.sort(() => Math.random() - 0.5);
+                    eligibleToSit.sort((a, b) => b.gamesPlayed - a.gamesPlayed);
+                    
+                    nextSitting = eligibleToSit.slice(0, numToSit);
+                    const sittingIds = nextSitting.map(p => p.id);
+                    nextPlaying = activePlayers.filter(p => !sittingIds.includes(p.id));
+                }
+
+                const optimalPairs = optimizePairs(nextPlaying);
+                
+                optimalPairs.sort((a, b) => (b[0].score + b[1].score) - (a[0].score + a[1].score));
+                
+                const newMatches = [];
+                for (let i = 0; i < optimalPairs.length; i += 2) {
+                    if (i + 1 < optimalPairs.length) {
+                        newMatches.push({
+                            team1: optimalPairs[i],
+                            team2: optimalPairs[i + 1]
+                        });
+                    }
+                }
+
+                setMatches(newMatches);
+                setSittingOut(nextSitting);
+                setMatchResults({});
+                setErrorMessage('');
+                setAppState('playing');
+                
+                setTimeLeft(15 * 60);
+                setIsTimerRunning(true);
+                
+                if (!isRegen) {
+                    setCurrentRound(prev => prev + 1);
+                }
+            };
+
+            const handleScoreInput = (matchIndex, winningTeamIndex) => {
+                setMatchResults({
+                    ...matchResults,
+                    [matchIndex]: winningTeamIndex
+                });
+                setErrorMessage('');
+            };
+
+            const finishRound = () => {
+                if (Object.keys(matchResults).length < matches.length) {
+                    setErrorMessage("Please select a winner for every match before finishing the round.");
+                    return;
+                }
+
+                let updatedPlayers = [...players];
+
+                // Update sit-out flags
+                const sittingIds = sittingOut.map(p => p.id);
+                updatedPlayers = updatedPlayers.map(p => ({
+                    ...p,
+                    satOutLastRound: sittingIds.includes(p.id)
+                }));
+
+                // Record detailed match history log
+                const currentRoundLog = {
+                    round: currentRound,
+                    matches: matches.map((match, index) => {
+                        const winningTeamIdx = matchResults[index];
+                        const t1Name = `${match.team1[0].name} & ${match.team1[1].name}`;
+                        const t2Name = `${match.team2[0].name} & ${match.team2[1].name}`;
+                        return {
+                            team1: t1Name,
+                            team2: t2Name,
+                            winner: winningTeamIdx === 0 ? t1Name : t2Name
+                        };
+                    })
+                };
+                setMatchHistoryLog([...matchHistoryLog, currentRoundLog]);
+
+                // Process Match Results for Leaderboard Updates
+                matches.forEach((match, index) => {
+                    const winningTeamIdx = matchResults[index];
+                    const team1 = match.team1;
+                    const team2 = match.team2;
+                    
+                    const winners = winningTeamIdx === 0 ? team1 : team2;
+                    const losers = winningTeamIdx === 0 ? team2 : team1;
+
+                    // Winners Stats
+                    winners.forEach(p => {
+                        const playerIndex = updatedPlayers.findIndex(up => up.id === p.id);
+                        const partner = winners.find(partner => partner.id !== p.id);
+                        updatedPlayers[playerIndex].score += 1;
+                        updatedPlayers[playerIndex].gamesPlayed += 1;
+                        updatedPlayers[playerIndex].pastPartners.push(partner.id);
+                    });
+
+                    // Losers Stats
+                    losers.forEach(p => {
+                        const playerIndex = updatedPlayers.findIndex(up => up.id === p.id);
+                        const partner = losers.find(partner => partner.id !== p.id);
+                        updatedPlayers[playerIndex].score -= 1;
+                        updatedPlayers[playerIndex].gamesPlayed += 1;
+                        updatedPlayers[playerIndex].pastPartners.push(partner.id);
+                    });
+                });
+
+                setPlayers(updatedPlayers);
+                setAppState('setup');
+            };
+
+            const PlayerList = () => (
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
+                    <div className="flex justify-between items-center mb-4">
+                        <h2 className="text-xl font-bold text-slate-800">Roster & Leaderboard</h2>
+                        <button 
+                            onClick={exportToCSV} 
+                            disabled={players.length === 0}
+                            className="text-xs bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold px-3 py-1.5 rounded transition-colors border border-emerald-200 flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                            title="Export Final Results & Match History"
+                        >
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+                            Export CSV
+                        </button>
+                    </div>
+                    
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                            <thead>
+                                <tr className="border-b border-slate-200 text-sm text-slate-500">
+                                    <th className="pb-2 font-semibold">Status</th>
+                                    <th className="pb-2 font-semibold">Name</th>
+                                    <th className="pb-2 font-semibold text-center">Score</th>
+                                    <th className="pb-2 font-semibold text-center">Games</th>
+                                    {appState === 'setup' && <th className="pb-2 font-semibold text-right">Actions</th>}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[...players]
+                                    .sort((a, b) => b.score - a.score)
+                                    .map((p) => (
+                                    <tr key={p.id} className={`border-b border-slate-100 ${!p.isActive ? 'opacity-50' : ''}`}>
+                                        <td className="py-3">
+                                            <button 
+                                                onClick={() => togglePlayerActive(p.id)}
+                                                className={`w-3 h-3 rounded-full ${p.isActive ? 'bg-green-500' : 'bg-slate-300'}`}
+                                                title={p.isActive ? 'Active' : 'Inactive'}
+                                            />
+                                        </td>
+                                        <td className="py-3 font-medium text-slate-800">
+                                            {p.name}
+                                            {p.satOutLastRound && <span className="ml-2 text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">Rested</span>}
+                                        </td>
+                                        <td className="py-3 text-center font-bold text-emerald-600">{p.score > 0 ? `+${p.score}` : p.score}</td>
+                                        <td className="py-3 text-center text-slate-600">{p.gamesPlayed}</td>
+                                        {appState === 'setup' && (
+                                            <td className="py-3 text-right">
+                                                <button onClick={() => removePlayer(p.id)} className="text-red-500 hover:text-red-700 text-sm font-medium">Remove</button>
+                                            </td>
+                                        )}
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                        {players.length === 0 && (
+                            <div className="text-center py-8 text-slate-400">Add players to get started.</div>
+                        )}
+                    </div>
+
+                    {/* Reset Session Section */}
+                    <div className="mt-6 pt-4 border-t border-slate-100 flex justify-end">
+                        {showResetConfirm ? (
+                            <div className="flex items-center gap-3">
+                                <span className="text-sm font-medium text-red-600">Clear all data?</span>
+                                <button onClick={handleReset} className="text-sm bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded transition-colors shadow-sm">Yes, Reset</button>
+                                <button onClick={() => setShowResetConfirm(false)} className="text-sm bg-slate-200 hover:bg-slate-300 text-slate-800 px-3 py-1 rounded transition-colors">Cancel</button>
+                            </div>
+                        ) : (
+                            <button onClick={() => setShowResetConfirm(true)} disabled={players.length === 0} className="text-sm text-slate-400 hover:text-red-500 transition-colors font-medium disabled:opacity-50 disabled:hover:text-slate-400">
+                                Reset Session
+                            </button>
+                        )}
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="min-h-screen p-6">
+                    <div className="max-w-5xl mx-auto space-y-6">
+                        
+                        {/* Header */}
+                        <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-emerald-600 text-white p-6 rounded-xl shadow-md">
+                            <div className="flex items-center gap-4">
+                                {/* CUSTOM LOGO SETTINGS */}
+                                {/* To use your own logo: 
+                                    1. Delete the <svg> block below. 
+                                    2. Uncomment the <img> tag and put a link to your image in the src="". 
+                                */}
+                                {/* <img src="https://link-to-your-club-logo.com/logo.png" alt="Club Logo" className="w-12 h-12 rounded bg-white p-1" /> */}
+                                
+                                <svg className="w-10 h-10 text-emerald-100" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-1-13h2v4h-2zm0 6h2v2h-2z" opacity="0.3"/>
+                                    <path d="M14.5 9.5L12 12l2.5 2.5 1.41-1.41L14.83 12l1.08-1.09L14.5 9.5zm-5 0l-1.41 1.41L9.17 12l-1.08 1.09L9.5 14.5 12 12 9.5 9.5z"/>
+                                </svg>
+                                
+                                <div>
+                                    <h1 className="text-2xl font-bold">Badminton Matchmaker</h1>
+                                    <p className="text-emerald-200 text-sm mt-1">Smart +/- Pairing Algorithm</p>
+                                </div>
+                            </div>
+                            
+                            <div className="flex items-center gap-4 bg-emerald-700 p-3 rounded-lg">
+                                <label className="text-sm font-medium">Courts:</label>
+                                <input 
+                                    type="number" 
+                                    min="1" 
+                                    max="10" 
+                                    value={numCourts}
+                                    onChange={(e) => setNumCourts(parseInt(e.target.value) || 1)}
+                                    disabled={appState !== 'setup'}
+                                    className="w-16 bg-emerald-800 border border-emerald-500 rounded p-1 text-center text-white focus:outline-none focus:ring-2 focus:ring-white"
+                                />
+                            </div>
+                        </header>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                            
+                            {/* Left Column: Player Management */}
+                            <div className="lg:col-span-1 space-y-6">
+                                {appState === 'setup' && (
+                                    <form onSubmit={addPlayer} className="flex gap-2">
+                                        <input
+                                            type="text"
+                                            placeholder="Player Name"
+                                            value={newPlayerName}
+                                            onChange={(e) => setNewPlayerName(e.target.value)}
+                                            className="flex-1 border border-slate-300 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                                        />
+                                        <button type="submit" className="bg-emerald-600 text-white px-4 py-2 rounded-lg font-medium hover:bg-emerald-700 transition-colors">
+                                            Add
+                                        </button>
+                                    </form>
+                                )}
+                                <PlayerList />
+                            </div>
+
+                            {/* Right Column: Game Management */}
+                            <div className="lg:col-span-2 space-y-6">
+                                
+                                {appState === 'setup' && (
+                                    <div className="bg-white p-10 rounded-xl shadow-sm border border-slate-200 text-center flex flex-col items-center justify-center min-h-[400px]">
+                                        <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mb-4">
+                                            <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"></path><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                        </div>
+                                        <h3 className="text-xl font-bold text-slate-800 mb-2">Ready for Round {currentRound + 1}</h3>
+                                        <p className="text-slate-500 mb-6 max-w-md">
+                                            Ensure all players are added and marked active. The algorithm will automatically handle sit-outs, newcomers, and balanced pairings.
+                                        </p>
+                                        <button 
+                                            onClick={generateRound}
+                                            disabled={players.filter(p => p.isActive).length < 4}
+                                            className="bg-emerald-600 text-white px-8 py-3 rounded-full font-bold text-lg hover:bg-emerald-700 transition-colors shadow-lg shadow-emerald-200 disabled:opacity-50 disabled:cursor-not-allowed"
+                                        >
+                                            Generate Matches
+                                        </button>
+                                        {players.filter(p => p.isActive).length < 4 && (
+                                            <p className="text-red-500 text-sm mt-3">Need at least 4 active players.</p>
+                                        )}
+                                    </div>
+                                )}
+
+                                {appState === 'playing' && (
+                                    <div className="space-y-6">
+                                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-4 rounded-xl shadow-sm border border-slate-200">
+                                            <div className="flex items-center gap-4">
+                                                <h2 className="text-2xl font-bold text-slate-800">Round {currentRound} Matches</h2>
+                                                
+                                                {/* Built-in Timer UI */}
+                                                <div className="flex items-center bg-slate-50 rounded-lg p-1 border border-slate-200 shadow-inner">
+                                                    <span className={`font-mono text-xl font-bold px-3 py-1 ${timeLeft === 0 ? 'text-red-600 animate-pulse' : 'text-slate-700'}`}>
+                                                        {formatTime(timeLeft)}
+                                                    </span>
+                                                    <button 
+                                                        onClick={() => setIsTimerRunning(!isTimerRunning)} 
+                                                        className="p-2 text-slate-500 hover:text-emerald-600 focus:outline-none"
+                                                        title={isTimerRunning ? "Pause" : "Play"}
+                                                    >
+                                                        {isTimerRunning ? (
+                                                            <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zM7 8a1 1 0 012 0v4a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v4a1 1 0 102 0V8a1 1 0 00-1-1z" clipRule="evenodd" /></svg>
+                                                        ) : (
+                                                            <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" clipRule="evenodd" /></svg>
+                                                        )}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            
+                                            <div className="flex flex-col items-end gap-2">
+                                                <div className="flex gap-2 w-full md:w-auto">
+                                                    <button 
+                                                        id="regen-button"
+                                                        onClick={generateRound}
+                                                        className="bg-slate-200 text-slate-700 px-4 py-2 rounded-lg font-bold hover:bg-slate-300 transition-colors shadow-sm flex-1 md:flex-none"
+                                                    >
+                                                        Regenerate
+                                                    </button>
+                                                    <button 
+                                                        onClick={finishRound}
+                                                        className="bg-green-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-green-700 transition-colors shadow-md flex-1 md:flex-none"
+                                                    >
+                                                        Finish Round
+                                                    </button>
+                                                </div>
+                                                {errorMessage && <span className="text-red-500 text-sm font-medium">{errorMessage}</span>}
+                                            </div>
+                                        </div>
+
+                                        {sittingOut.length > 0 && (
+                                            <div className="bg-amber-50 border border-amber-200 p-4 rounded-xl text-amber-800">
+                                                <span className="font-bold mr-2">Sitting Out:</span>
+                                                {sittingOut.map(p => p.name).join(', ')}
+                                            </div>
+                                        )}
+
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                            {matches.map((match, idx) => (
+                                                <div key={idx} className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden flex flex-col">
+                                                    <div className="bg-slate-100 px-4 py-2 border-b border-slate-200 font-semibold text-slate-600 text-sm text-center">
+                                                        Court {idx + 1}
+                                                    </div>
+                                                    
+                                                    <div className="p-4 flex-1 flex flex-col gap-4">
+                                                        {/* Team 1 */}
+                                                        <div 
+                                                            onClick={() => handleScoreInput(idx, 0)}
+                                                            className={`flex-1 p-3 rounded-lg border-2 cursor-pointer transition-all flex flex-col items-center justify-center text-center
+                                                                ${matchResults[idx] === 0 
+                                                                    ? 'border-green-500 bg-green-50 text-green-900 shadow-inner' 
+                                                                    : 'border-transparent bg-slate-50 hover:bg-slate-100 text-slate-700'}`}
+                                                        >
+                                                            <div className="font-bold text-lg">{match.team1[0].name} & {match.team1[1].name}</div>
+                                                            <div className="text-xs opacity-75">Combined Score: {match.team1[0].score + match.team1[1].score}</div>
+                                                            {matchResults[idx] === 0 && <div className="mt-1 text-sm font-bold text-green-600">✓ WINNER</div>}
+                                                        </div>
+
+                                                        <div className="text-center font-bold text-slate-300 text-sm uppercase tracking-widest">VS</div>
+
+                                                        {/* Team 2 */}
+                                                        <div 
+                                                            onClick={() => handleScoreInput(idx, 1)}
+                                                            className={`flex-1 p-3 rounded-lg border-2 cursor-pointer transition-all flex flex-col items-center justify-center text-center
+                                                                ${matchResults[idx] === 1 
+                                                                    ? 'border-green-500 bg-green-50 text-green-900 shadow-inner' 
+                                                                    : 'border-transparent bg-slate-50 hover:bg-slate-100 text-slate-700'}`}
+                                                        >
+                                                            <div className="font-bold text-lg">{match.team2[0].name} & {match.team2[1].name}</div>
+                                                            <div className="text-xs opacity-75">Combined Score: {match.team2[0].score + match.team2[1].score}</div>
+                                                            {matchResults[idx] === 1 && <div className="mt-1 text-sm font-bold text-green-600">✓ WINNER</div>}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+                                
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<BadmintonApp />);
+    </script>
+</body>
+</html>
